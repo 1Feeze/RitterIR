@@ -1,0 +1,285 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate app module
+        run: |
+          mkdir -p app/src/main/java/com/example/ritterir
+          cat > app/build.gradle.kts <<'RITTER_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.ritterir"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.ritterir"
+                  minSdk = 21
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          RITTER_EOF
+          cat > app/src/main/AndroidManifest.xml <<'RITTER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.TRANSMIT_IR" />
+              <uses-feature android:name="android.hardware.consumerir" android:required="false" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="Ritter GALASSIA"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          RITTER_EOF
+          cat > app/src/main/java/com/example/ritterir/MainActivity.kt <<'RITTER_EOF'
+          package com.example.ritterir
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Context
+          import android.content.SharedPreferences
+          import android.hardware.ConsumerIrManager
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.text.InputType
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.Switch
+          import android.widget.TextView
+          import android.widget.Toast
+
+          /**
+           * Пульт для люстры Ritter GALASSIA через ИК-порт телефона.
+           *
+           * Коды кнопок задаются в самом приложении: включите «Режим настройки»,
+           * нажмите кнопку и введите код одним из способов:
+           *   1) NEC:  "адрес команда" в hex, например  00 45   (шлётся addr, ~addr, cmd, ~cmd, LSB first, 38 кГц)
+           *   2) RAW:  длительности в мкс через запятую, начиная с импульса (mark): 9000,4500,560,560,...
+           */
+          class MainActivity : Activity() {
+
+              private class Btn(val key: String, val label: String, val repeat: Boolean)
+
+              private val buttons = listOf(
+                  Btn("power", "Вкл / Выкл", false),
+                  Btn("night", "Ночной режим", false),
+                  Btn("bup", "Ярче", true),
+                  Btn("bdown", "Тусклее", true),
+                  Btn("kminus", "K−  (теплее)", true),
+                  Btn("kplus", "K+  (холоднее)", true),
+                  Btn("auto", "AUTO", false),
+                  Btn("p20", "20 %", false),
+                  Btn("p50", "50 %", false),
+                  Btn("p100", "100 %", false),
+                  Btn("a", "A  (кольцо?)", false),
+                  Btn("b", "B  (центр?)", false),
+              )
+
+              private var ir: ConsumerIrManager? = null
+              private lateinit var prefs: SharedPreferences
+              private var editMode = false
+              private val handler = Handler(Looper.getMainLooper())
+              private var repeater: Runnable? = null
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  prefs = getSharedPreferences("codes", MODE_PRIVATE)
+                  ir = getSystemService(Context.CONSUMER_IR_SERVICE) as? ConsumerIrManager
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(24), dp(16), dp(16))
+                  }
+
+                  root.addView(TextView(this).apply {
+                      text = "Ritter GALASSIA"
+                      textSize = 24f
+                      gravity = Gravity.CENTER
+                  })
+
+                  val status = TextView(this).apply {
+                      textSize = 13f
+                      gravity = Gravity.CENTER
+                      text = if (ir?.hasIrEmitter() == true) "ИК-порт найден"
+                             else "В телефоне нет ИК-порта — кнопки работать не будут"
+                  }
+                  root.addView(status)
+
+                  val sw = Switch(this).apply {
+                      text = "Режим настройки кодов"
+                      setOnCheckedChangeListener { _, on -> editMode = on }
+                  }
+                  root.addView(sw, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8); bottomMargin = dp(8) })
+
+                  buttons.chunked(2).forEach { pair ->
+                      val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                      pair.forEach { b -> row.addView(makeButton(b), LinearLayout.LayoutParams(0, dp(64), 1f).apply {
+                          setMargins(dp(4), dp(4), dp(4), dp(4)) }) }
+                      root.addView(row)
+                  }
+
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+
+              private fun makeButton(b: Btn): Button = Button(this).apply {
+                  text = b.label
+                  isAllCaps = false
+                  setOnTouchListener { v, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              v.isPressed = true
+                              if (!editMode) press(b)
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              v.isPressed = false
+                              stopRepeat()
+                              if (editMode) editCode(b)
+                              true
+                          }
+                          MotionEvent.ACTION_CANCEL -> {
+                              v.isPressed = false
+                              stopRepeat()
+                              true
+                          }
+                          else -> true
+                      }
+                  }
+              }
+
+              private fun press(b: Btn) {
+                  if (!send(b)) return
+                  if (b.repeat) {
+                      val r = object : Runnable {
+                          override fun run() {
+                              send(b)
+                              handler.postDelayed(this, 130)
+                          }
+                      }
+                      repeater = r
+                      handler.postDelayed(r, 400)
+                  }
+              }
+
+              private fun stopRepeat() {
+                  repeater?.let { handler.removeCallbacks(it) }
+                  repeater = null
+              }
+
+              private fun send(b: Btn): Boolean {
+                  val m = ir
+                  if (m == null || !m.hasIrEmitter()) {
+                      toast("Нет ИК-порта")
+                      return false
+                  }
+                  val code = prefs.getString(b.key, "") ?: ""
+                  val pattern = parse(code)
+                  if (pattern == null) {
+                      toast("Код для «${b.label}» не задан. Включите режим настройки.")
+                      return false
+                  }
+                  m.transmit(38000, pattern)
+                  return true
+              }
+
+              private fun parse(s: String): IntArray? {
+                  val t = s.trim()
+                  if (t.isEmpty()) return null
+                  return try {
+                      if (t.contains(',')) {
+                          t.split(',').map { it.trim() }.filter { it.isNotEmpty() }.map { it.toInt() }.toIntArray()
+                      } else {
+                          val p = t.split(Regex("[\\s:]+"))
+                          nec(p[0].toInt(16), p[1].toInt(16))
+                      }
+                  } catch (e: Exception) {
+                      null
+                  }
+              }
+
+              private fun nec(addr: Int, cmd: Int): IntArray {
+                  val l = ArrayList<Int>()
+                  l += 9000; l += 4500
+                  val bytes = intArrayOf(addr and 255, addr.inv() and 255, cmd and 255, cmd.inv() and 255)
+                  for (byte in bytes) for (i in 0..7) {
+                      l += 560
+                      l += if (((byte shr i) and 1) == 1) 1690 else 560
+                  }
+                  l += 560
+                  return l.toIntArray()
+              }
+
+              private fun editCode(b: Btn) {
+                  val input = EditText(this).apply {
+                      setText(prefs.getString(b.key, ""))
+                      hint = "NEC: 00 45   или RAW: 9000,4500,560,..."
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                      setPadding(dp(16), dp(8), dp(16), dp(8))
+                  }
+                  AlertDialog.Builder(this)
+                      .setTitle("Код: ${b.label}")
+                      .setView(input)
+                      .setPositiveButton("Сохранить") { _, _ ->
+                          prefs.edit().putString(b.key, input.text.toString()).apply()
+                          toast("Сохранено")
+                      }
+                      .setNeutralButton("Проверить") { _, _ ->
+                          val p = parse(input.text.toString())
+                          if (p != null) ir?.transmit(38000, p) else toast("Неверный формат")
+                      }
+                      .setNegativeButton("Отмена", null)
+                      .show()
+              }
+
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+          }
+          RITTER_EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Build debug APK
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RitterIR-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
